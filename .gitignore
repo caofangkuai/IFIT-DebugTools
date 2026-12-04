@@ -1,0 +1,26 @@
+# 构建产物
+/IFIT_DebugTools.exe
+*.o
+*.obj
+*.a
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 运行时产物
+*.log
+push3012.ini
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# 说明：agents/ 与 generated/ 是项目的一部分（预编译组件与嵌入数组），
+# 需要一并提交，因此这里不做忽略。

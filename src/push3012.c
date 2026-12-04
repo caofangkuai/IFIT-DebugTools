@@ -130,7 +130,7 @@ static jobject find_handler(jvmtiEnv *jvmti, jclass handler_cls) {
     }
 }
 
-static DWORD WINAPI agent_thread(LPVOID unused) {
+static DWORD WINAPI agent_main(LPVOID unused) {
     char room[64], ecpkey[128], type[32], message[64];
     char data[2048];
     int code = 3012;
@@ -260,6 +260,17 @@ done:
     return 0;
 }
 
+/* 关键：inject.exe 用 LoadLibraryA 注入。同一个 DLL 第二次 LoadLibrary 只会
+ * 增加引用计数并直接返回已有模块，**不会再次调用 DllMain**，所以如果不卸载，
+ * 第二次及以后的下发（包括返回列表后重新连接）都是空操作。
+ * 每次执行完主动释放注入时拿到的那一份引用并退出线程，下一次 LoadLibrary
+ * 才会重新走 DLL_PROCESS_ATTACH，重新读取 ini 并投递命令。 */
+static DWORD WINAPI agent_entry(LPVOID unused) {
+    agent_main(unused);
+    FreeLibraryAndExitThread(g_inst, 0);
+    return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
@@ -269,7 +280,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         p = strrchr(g_dir, '\\');
         if (p) *p = 0;
         DisableThreadLibraryCalls(inst);
-        CreateThread(NULL, 0, agent_thread, NULL, 0, NULL);
+        CreateThread(NULL, 0, agent_entry, NULL, 0, NULL);
     }
     return TRUE;
 }

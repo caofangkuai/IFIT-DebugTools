@@ -1,15 +1,26 @@
 /*
  * nofullscreen.c -- injected into ExamClient.exe by the local-deployment tab.
  *
- * Hooks user32!ShowWindow and user32!SetWindowPos through the import tables of
- * every loaded module (CEF's libcef.dll included), so the client's own
- * full-screen calls are translated before they take effect:
- *   - ShowWindow(SW_SHOWMAXIMIZED / SW_SHOWFULLSCREEN) -> SW_SHOWNORMAL
- *   - SetWindowPos with a screen-sized rectangle -> 1200x800, centred,
- *     WS_EX_TOPMOST removed
- * A low-frequency in-process watchdog remains as a backstop.
+ * Reverse-engineering notes (ExamClient.exe, Delphi VCL):
+ *   - main form TFrmMain is defined in the DFM with
+ *       BorderStyle = bsNone       -> WS_POPUP
+ *       WindowState = wsMaximized  -> WS_MAXIMIZE
+ *   - VCL TForm.SetWindowState (FUN_004c61d8) maps state 2 through the table at
+ *     VA 0x683850 (1, 6, 3, ...) to ShowWindow(SW_SHOWMAXIMIZED), and
+ *     TApplication.Run calls it at 0x4ce2d0+0x70.
+ *   - the DLL is injected ~2.5 s after the process starts, i.e. after the form
+ *     is already maximized, so hooking ShowWindow alone cannot undo it.
+ *   - MoveWindow on a WS_MAXIMIZE window does NOT unmaximize; the old watchdog
+ *     only moved the window and the state stayed maximized. That is why the
+ *     previous DLL had no visible effect.
  *
- * Build: i686-w64-mingw32-gcc -O2 -Wall -shared -o win/nofullscreen.dll \
+ * This version:
+ *   - strips WS_MAXIMIZE (and calls SW_RESTORE) before resizing;
+ *   - hooks ShowWindow / SetWindowPos / SetWindowLongW/A;
+ *   - does not skip WS_EX_TOOLWINDOW windows;
+ *   - enforces once immediately, then every 800 ms.
+ *
+ * Build: i686-w64-mingw32-gcc -O2 -Wall -shared -o agents/nofullscreen.dll \
  *        src/nofullscreen.c -luser32
  */
 #define WIN32_LEAN_AND_MEAN
@@ -18,10 +29,13 @@
 
 typedef BOOL (WINAPI *PFN_SETWINDOWPOS)(HWND, HWND, int, int, int, int, UINT);
 typedef BOOL (WINAPI *PFN_SHOWWINDOW)(HWND, int);
+typedef LONG (WINAPI *PFN_SETWINDOWLONG)(HWND, int, LONG);
 
 static DWORD g_pid;
 static PFN_SETWINDOWPOS g_realSetWindowPos;
 static PFN_SHOWWINDOW g_realShowWindow;
+static PFN_SETWINDOWLONG g_realSetWindowLongA;
+static PFN_SETWINDOWLONG g_realSetWindowLongW;
 static HMODULE g_mods[256];
 static int g_nmods;
 
@@ -31,7 +45,8 @@ static int is_root_window(HWND h) {
     GetWindowThreadProcessId(h, &pid);
     if (pid != g_pid) return 0;
     if (GetAncestor(h, GA_ROOT) != h) return 0;
-    if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return 0;
+    /* 注意：考试模式下窗体可能带 WS_EX_TOOLWINDOW（隐藏任务栏按钮），
+     * 旧版本在这里直接跳过，导致主窗体永远不处理。 */
     return 1;
 }
 
@@ -40,30 +55,106 @@ static void drop_topmost(HWND h) {
     if (ex & WS_EX_TOPMOST) SetWindowLongW(h, GWL_EXSTYLE, ex & ~WS_EX_TOPMOST);
 }
 
+static int screen_sized(HWND h) {
+    RECT r;
+    int w, hh, sw, sh;
+    if (!GetWindowRect(h, &r)) return 0;
+    w = r.right - r.left;
+    hh = r.bottom - r.top;
+    sw = GetSystemMetrics(SM_CXSCREEN);
+    sh = GetSystemMetrics(SM_CYSCREEN);
+    return w >= sw - 4 && hh >= sh - 4;
+}
+
+/* 把窗口从“最大化/铺满屏幕”恢复成 1200x800 的窗口。
+ * 关键点：必须先清掉 WS_MAXIMIZE（或 SW_RESTORE），否则 MoveWindow 只会
+ * 修改最大化窗口背后的还原尺寸，视觉上仍然是全屏。 */
+static void make_windowed(HWND h) {
+    LONG st = GetWindowLongW(h, GWL_STYLE);
+    RECT wa;
+    int sw, sh, w, hh, x, y;
+
+    if (st & WS_MAXIMIZE) {
+        g_realSetWindowLongW(h, GWL_STYLE, st & ~WS_MAXIMIZE);
+        if (g_realShowWindow) g_realShowWindow(h, SW_RESTORE);
+    }
+    drop_topmost(h);
+
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+        wa.left = wa.top = 0;
+        wa.right = GetSystemMetrics(SM_CXSCREEN);
+        wa.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+    sw = wa.right - wa.left;
+    sh = wa.bottom - wa.top;
+    w = sw - 160;
+    hh = sh - 160;
+    if (w > 1200) w = 1200;
+    if (hh > 800) hh = 800;
+    if (w < 640) w = sw;
+    if (hh < 480) hh = sh;
+    x = wa.left + (sw - w) / 2;
+    y = wa.top + (sh - hh) / 2;
+    if (x < wa.left) x = wa.left;
+    if (y < wa.top) y = wa.top;
+    g_realSetWindowPos(h, HWND_NOTOPMOST, x, y, w, hh, SWP_NOACTIVATE);
+    SetPropA(h, "ifit_nofs", (HANDLE)(ULONG_PTR)GetTickCount());
+}
+
 static BOOL WINAPI my_SetWindowPos(HWND h, HWND after, int x, int y,
                                    int cx, int cy, UINT flags) {
-    if (is_root_window(h) && !(flags & SWP_NOSIZE) && cx > 0 && cy > 0) {
-        int sw = GetSystemMetrics(SM_CXSCREEN);
-        int sh = GetSystemMetrics(SM_CYSCREEN);
-        if (cx >= sw - 4 && cy >= sh - 4) {
-            drop_topmost(h);
-            x = (sw - 1200) / 2;
-            y = (sh - 800) / 2;
-            if (x < 0) x = 0;
-            if (y < 0) y = 0;
-            cx = 1200;
-            cy = 800;
-            flags &= ~SWP_NOSIZE;
+    if (is_root_window(h)) {
+        LONG st = GetWindowLongW(h, GWL_STYLE);
+        /* 客户端 tmr1 每 200ms 用 SetWindowPos(HWND_TOPMOST, NOSIZE|NOMOVE)
+         * 重新置顶，这里直接改成 HWND_NOTOPMOST。 */
+        if (after == HWND_TOPMOST) after = HWND_NOTOPMOST;
+        if (!(flags & SWP_NOSIZE)) {
+            /* 客户端想最大化（带尺寸地 SetWindowPos）时直接改成窗口化 */
+            if (st & WS_MAXIMIZE) {
+                make_windowed(h);
+                return TRUE;
+            }
+            if (cx > 0 && cy > 0) {
+                int sw = GetSystemMetrics(SM_CXSCREEN);
+                int sh = GetSystemMetrics(SM_CYSCREEN);
+                if (cx >= sw - 4 && cy >= sh - 4) {
+                    make_windowed(h);
+                    return TRUE;
+                }
+            }
         }
     }
     return g_realSetWindowPos(h, after, x, y, cx, cy, flags);
 }
 
 static BOOL WINAPI my_ShowWindow(HWND h, int cmd) {
-    if (is_root_window(h) &&
-        (cmd == SW_SHOWMAXIMIZED || cmd == 11 /* SW_SHOWFULLSCREEN */))
-        cmd = SW_SHOWNORMAL;
-    return g_realShowWindow(h, cmd);
+    BOOL r;
+    if (is_root_window(h)) {
+        LONG st = GetWindowLongW(h, GWL_STYLE);
+        if (cmd == SW_SHOWMAXIMIZED || cmd == 11 /* SW_SHOWFULLSCREEN */ ||
+            ((cmd == SW_SHOW || cmd == SW_SHOWDEFAULT) && (st & WS_MAXIMIZE))) {
+            if (st & WS_MAXIMIZE)
+                g_realSetWindowLongW(h, GWL_STYLE, st & ~WS_MAXIMIZE);
+            cmd = SW_SHOWNORMAL;
+        }
+    }
+    r = g_realShowWindow(h, cmd);
+    if ((cmd == SW_SHOWNORMAL || cmd == SW_SHOW) && is_root_window(h) &&
+        screen_sized(h))
+        make_windowed(h);
+    return r;
+}
+
+static LONG WINAPI my_SetWindowLongA(HWND h, int idx, LONG val) {
+    if (idx == GWL_STYLE) val &= ~WS_MAXIMIZE;
+    else if (idx == GWL_EXSTYLE) val &= ~WS_EX_TOPMOST;
+    return g_realSetWindowLongA(h, idx, val);
+}
+
+static LONG WINAPI my_SetWindowLongW(HWND h, int idx, LONG val) {
+    if (idx == GWL_STYLE) val &= ~WS_MAXIMIZE;
+    else if (idx == GWL_EXSTYLE) val &= ~WS_EX_TOPMOST;
+    return g_realSetWindowLongW(h, idx, val);
 }
 
 static void patch_slot(void **slot, void *fn) {
@@ -112,6 +203,14 @@ static void hook_module(HMODULE mod) {
                 if (!g_realShowWindow) g_realShowWindow = (PFN_SHOWWINDOW)cur;
                 if (cur != (void *)my_ShowWindow)
                     patch_slot((void **)&slot->u1.Function, (void *)my_ShowWindow);
+            } else if (!lstrcmpiA(name, "SetWindowLongA")) {
+                if (!g_realSetWindowLongA) g_realSetWindowLongA = (PFN_SETWINDOWLONG)cur;
+                if (cur != (void *)my_SetWindowLongA)
+                    patch_slot((void **)&slot->u1.Function, (void *)my_SetWindowLongA);
+            } else if (!lstrcmpiA(name, "SetWindowLongW")) {
+                if (!g_realSetWindowLongW) g_realSetWindowLongW = (PFN_SETWINDOWLONG)cur;
+                if (cur != (void *)my_SetWindowLongW)
+                    patch_slot((void **)&slot->u1.Function, (void *)my_SetWindowLongW);
             }
         }
     }
@@ -132,44 +231,49 @@ static void hook_all_modules(void) {
 }
 
 static BOOL CALLBACK watch_cb(HWND h, LPARAM unused) {
-    RECT r;
-    int w, hh, sw, sh;
+    LONG st, ex;
     (void)unused;
     if (!IsWindowVisible(h) || !is_root_window(h)) return TRUE;
-    drop_topmost(h);
-    GetWindowRect(h, &r);
-    w = r.right - r.left;
-    hh = r.bottom - r.top;
-    sw = GetSystemMetrics(SM_CXSCREEN);
-    sh = GetSystemMetrics(SM_CYSCREEN);
-    if (w >= sw - 4 && hh >= sh - 4) {
+
+    st = GetWindowLongW(h, GWL_STYLE);
+    ex = GetWindowLongW(h, GWL_EXSTYLE);
+    if (ex & WS_EX_TOPMOST) drop_topmost(h);
+
+    if (!(st & WS_MAXIMIZE) && !screen_sized(h)) return TRUE;
+
+    {
         DWORD last = (DWORD)(ULONG_PTR)GetPropA(h, "ifit_nofs");
         DWORD now = GetTickCount();
-        if (last && (int)(now - last) < 3000) return TRUE;
-        SetPropA(h, "ifit_nofs", (HANDLE)(ULONG_PTR)now);
-        MoveWindow(h, (sw - 1200) / 2, (sh - 800) / 2, 1200, 800, TRUE);
+        if (last && (int)(now - last) < 800) return TRUE;
+        make_windowed(h);
     }
     return TRUE;
+}
+
+static void enforce_now(void) {
+    if (g_realSetWindowPos && g_realShowWindow &&
+        g_realSetWindowLongA && g_realSetWindowLongW)
+        EnumWindows(watch_cb, 0);
 }
 
 static DWORD WINAPI hook_thread(LPVOID unused) {
     int i;
     (void)unused;
     hook_all_modules();
-    /* re-scan for modules loaded a moment later (e.g. libcef) */
-    for (i = 0; i < 30; i++) {
+    /* 后期加载的模块（CEF 等）也补上钩子 */
+    for (i = 0; i < 20; i++) {
         Sleep(1000);
         hook_all_modules();
-        if (g_nmods >= 8) break;
     }
     return 0;
 }
 
 static DWORD WINAPI watchdog(LPVOID unused) {
     (void)unused;
+    Sleep(300);
     for (;;) {
-        Sleep(1200);
-        EnumWindows(watch_cb, 0);
+        enforce_now();
+        Sleep(800);
     }
     return 0;
 }
@@ -177,7 +281,14 @@ static DWORD WINAPI watchdog(LPVOID unused) {
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        HMODULE u = GetModuleHandleA("user32.dll");
         g_pid = GetCurrentProcessId();
+        if (u) {
+            g_realShowWindow = (PFN_SHOWWINDOW)GetProcAddress(u, "ShowWindow");
+            g_realSetWindowPos = (PFN_SETWINDOWPOS)GetProcAddress(u, "SetWindowPos");
+            g_realSetWindowLongA = (PFN_SETWINDOWLONG)GetProcAddress(u, "SetWindowLongA");
+            g_realSetWindowLongW = (PFN_SETWINDOWLONG)GetProcAddress(u, "SetWindowLongW");
+        }
         DisableThreadLibraryCalls(inst);
         CreateThread(NULL, 0, hook_thread, NULL, 0, NULL);
         CreateThread(NULL, 0, watchdog, NULL, 0, NULL);

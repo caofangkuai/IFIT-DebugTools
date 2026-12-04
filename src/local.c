@@ -34,6 +34,13 @@ static char g_nofsDll[MAX_PATH];
 volatile LONG g_nofsOn = 0;
 static HANDLE g_nofsThread = NULL;
 
+static int is_client_exe(const char *base) {
+    if (_strnicmp(base, "ExamClient", 10) != 0) return 0;
+    /* ExamClientAgentMK.exe 是服务端 agent，不注入 */
+    if (_strnicmp(base, "ExamClientAgent", 15) == 0) return 0;
+    return 1;
+}
+
 static int pid_is_examclient(DWORD pid) {
     char path[MAX_PATH];
     DWORD n = sizeof(path);
@@ -44,36 +51,69 @@ static int pid_is_examclient(DWORD pid) {
     if (QueryFullProcessImageNameA(p, 0, path, &n)) {
         base = strrchr(path, '\\');
         base = base ? base + 1 : path;
-        ok = !_stricmp(base, "ExamClient.exe");
+        ok = is_client_exe(base);
     }
     CloseHandle(p);
     return ok;
 }
 
+/* 主窗体类名是 Delphi 的 TFrmMain；即使进程名/注入都失败，
+ * 也可以靠类名直接找到这个窗口。 */
+static int is_exam_window(HWND h, DWORD pid) {
+    char cls[64];
+    if (pid && pid_is_examclient(pid)) return 1;
+    if (GetClassNameA(h, cls, sizeof(cls)) && _stricmp(cls, "TFrmMain") == 0)
+        return 1;
+    return 0;
+}
+
 static BOOL CALLBACK nofs_enum_cb(HWND h, LPARAM unused) {
     DWORD pid;
     LONG st, ex;
-    RECT r;
+    RECT r, wa;
     int w, hh, sw, sh, x, y;
+    static int diag_done = 0;
     (void)unused;
     GetWindowThreadProcessId(h, &pid);
-    if (!pid || !IsWindowVisible(h) || !pid_is_examclient(pid)) return TRUE;
+    if (!pid || !IsWindowVisible(h) || !is_exam_window(h, pid)) return TRUE;
     st = GetWindowLongW(h, GWL_STYLE);
     ex = GetWindowLongW(h, GWL_EXSTYLE);
-    if (ex & WS_EX_TOOLWINDOW) return TRUE;
     if (ex & WS_EX_TOPMOST)
         SetWindowLongW(h, GWL_EXSTYLE, ex & ~WS_EX_TOPMOST);
     GetWindowRect(h, &r);
     w = r.right - r.left;
     hh = r.bottom - r.top;
-    sw = GetSystemMetrics(SM_CXSCREEN);
-    sh = GetSystemMetrics(SM_CYSCREEN);
-    if ((w >= sw - 4 && hh >= sh - 4) || ((st & WS_POPUP) && !(st & WS_CAPTION))) {
-        x = (sw - 1200) / 2;
-        y = (sh - 800) / 2;
-        if (x < 0) x = 0;
-        if (y < 0) y = 0;
-        MoveWindow(h, x, y, 1200, 800, TRUE);
+    if (!diag_done) {
+        char cls[64], m[220];
+        GetClassNameA(h, cls, sizeof(cls));
+        diag_done = 1;
+        snprintf(m, sizeof(m), "[诊断] 考试窗口 class=%s pid=%lu %dx%d style=0x%08lx",
+                 cls, (unsigned long)pid, w, hh, (unsigned long)st);
+        g3log(m);
+    }
+    if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
+        wa.left = wa.top = 0;
+        wa.right = GetSystemMetrics(SM_CXSCREEN);
+        wa.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+    sw = wa.right - wa.left;
+    sh = wa.bottom - wa.top;
+    /* 关键：主窗体是 bsNone + wsMaximized，单纯 MoveWindow 不会取消最大化，
+     * 必须先清 WS_MAXIMIZE 或 SW_RESTORE，再设置窗口大小。 */
+    if ((st & WS_MAXIMIZE) || (w >= sw - 4 && hh >= sh - 4)) {
+        if (st & WS_MAXIMIZE) {
+            SetWindowLongW(h, GWL_STYLE, st & ~WS_MAXIMIZE);
+            ShowWindow(h, SW_RESTORE);
+        }
+        w = sw - 160;
+        hh = sh - 160;
+        if (w > 1200) w = 1200;
+        if (hh > 800) hh = 800;
+        if (w < 640) w = sw;
+        if (hh < 480) hh = sh;
+        x = wa.left + (sw - w) / 2;
+        y = wa.top + (sh - hh) / 2;
+        MoveWindow(h, x, y, w, hh, TRUE);
     }
     return TRUE;
 }
@@ -81,7 +121,7 @@ static BOOL CALLBACK nofs_enum_cb(HWND h, LPARAM unused) {
 static DWORD WINAPI nofs_watch_thread(LPVOID unused) {
     (void)unused;
     while (g_nofsOn) {
-        Sleep(400);
+        Sleep(250);
         EnumWindows(nofs_enum_cb, 0);
     }
     return 0;
@@ -103,7 +143,7 @@ static const char *nofullscreen_dll(void) {
     char tmp[MAX_PATH];
     if (g_nofsDll[0]) return g_nofsDll;
     if (!GetTempPathA(sizeof(tmp), tmp)) return NULL;
-    snprintf(g_nofsDll, sizeof(g_nofsDll), "%sifit_nofs.dll", tmp);
+    snprintf(g_nofsDll, sizeof(g_nofsDll), "%sifit_nofs_v2.dll", tmp);
     if (!write_file(g_nofsDll, nofullscreen_blob, nofullscreen_blob_len)) {
         g_nofsDll[0] = 0;
         return NULL;
@@ -161,7 +201,7 @@ int inject_nofs_running(void) {
     pe.dwSize = sizeof(pe);
     if (Process32First(snap, &pe)) {
         do {
-            if (!_stricmp(pe.szExeFile, "ExamClient.exe") &&
+            if (is_client_exe(pe.szExeFile) &&
                 inject_dll_pid(pe.th32ProcessID, dll))
                 n++;
         } while (Process32Next(snap, &pe));
@@ -318,16 +358,32 @@ static void ensure_agent_service(void) {
     g3log(m);
 }
 
+static DWORD find_client_pid(void) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32 pe;
+    DWORD pid = 0;
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    memset(&pe, 0, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    if (Process32First(snap, &pe)) {
+        do {
+            if (is_client_exe(pe.szExeFile)) { pid = pe.th32ProcessID; break; }
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pid;
+}
+
 /* Wait for the agent to spawn the client, report which session it landed in,
  * then inject the full-screen hook (once its loader has settled). */
 static void wait_client_and_inject(int waitSec) {
     int i;
     DWORD pid = 0, sid = 0;
     char m[240];
-    for (i = 0; i < waitSec * 2; i++) {
-        pid = find_pid("ExamClient.exe");
+    for (i = 0; i < waitSec * 4; i++) {
+        pid = find_client_pid();
         if (pid) break;
-        Sleep(500);
+        Sleep(250);
     }
     if (!pid) {
         g3log("[!] 等待考生端进程超时：考试机 agent 没有拉起客户端");
@@ -337,13 +393,15 @@ static void wait_client_and_inject(int waitSec) {
     snprintf(m, sizeof(m), "[*] 考生端 PID=%lu 会话=%lu %s", pid, sid,
              sid == 0 ? "（Session 0，桌面不可见）" : "（当前会话，应可见）");
     g3log(m);
-    Sleep(2500);
+    Sleep(600);
     if (SendMessageA(g3_nofs, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         const char *nd = nofullscreen_dll();
         int ok = nd && inject_dll_pid(pid, nd);
         snprintf(m, sizeof(m), "[*] 取消全屏 DLL %s", ok ? "注入成功" : "注入失败");
         g3log(m);
-        if (!ok) start_nofs_watch();
+        /* 外部兜底：即使注入成功也开一份，DLL 只处理本进程窗口，
+         * 外部 watchdog 不受客户端模块检测影响。 */
+        start_nofs_watch();
     }
 }
 DWORD WINAPI stop_client_thread(LPVOID unused) {
